@@ -20,9 +20,8 @@ async function main() {
         console.log(`  - Title: ${j.title}`);
         console.log(`    Company: ${j.company}`);
         console.log(`    Email: ${j.recipientEmail}`);
-        console.log(`    Match: ${j.matchScore}%`);
       }
-      console.log('\nPreview sent to Telegram for approval.');
+      console.log('\nJob alert sent to Telegram.');
     } else if (result.skippedNoEmail > 0 && result.added === 0) {
       console.log('\nAll discovered listings require manual portal application (no email found in descriptions).');
       console.log('To include jobs without email (portal-only), set REQUIRE_EMAIL=false in .env');

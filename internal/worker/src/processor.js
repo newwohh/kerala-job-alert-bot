@@ -1,7 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import { searchJobs, searchQueries, extractEmail, findCompanyEmail } from './search.js';
-import { tailorApplication, createResumePdf } from './resume.js';
-import { sendApplicationPreview } from './telegram.js';
+import { sendJobAlert } from './telegram.js';
 
 const prisma = new PrismaClient();
 
@@ -49,11 +48,10 @@ export async function processNextJob({ maxJobs, requireEmail } = {}) {
         }
 
         let recipientEmail = extractEmail(item.description);
-        let recipientSource = recipientEmail ? 'job listing' : null;
         if (!recipientEmail && lookupsLeft > 0) {
           lookupsLeft--;
           const fromSite = await findCompanyEmail(item.company);
-          if (fromSite) ({ email: recipientEmail, source: recipientSource } = fromSite);
+          if (fromSite) recipientEmail = fromSite.email;
         }
 
         // If requireEmail is active, skip any listing with no usable email
@@ -66,35 +64,13 @@ export async function processNextJob({ maxJobs, requireEmail } = {}) {
           data: { ...item, source: 'Google Jobs via SerpAPI' }
         });
 
-        const tailored = await tailorApplication(job);
-        const resumeFile = await createResumePdf(job, tailored);
-
-        const application = await prisma.application.create({
-          data: {
-            jobId: job.id,
-            recipientEmail,
-            recipientSource,
-            emailSubject: tailored.emailSubject,
-            emailBody: tailored.emailBody,
-            tailoredResume: JSON.stringify({
-              summary: tailored.summary,
-              skills: tailored.skills,
-              experience: tailored.experience,
-              missingRequirements: tailored.missingRequirements
-            }),
-            resumeFile,
-            matchScore: tailored.matchScore
-          }
-        });
-
-        await sendApplicationPreview(application, job);
+        await sendJobAlert(job, recipientEmail);
         added++;
         processedJobs.push({
           id: job.id,
           title: job.title,
           company: job.company,
-          recipientEmail,
-          matchScore: tailored.matchScore
+          recipientEmail
         });
       } catch (e) {
         errors++;

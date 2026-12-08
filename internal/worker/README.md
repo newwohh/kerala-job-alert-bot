@@ -1,3 +1,3 @@
 # Background Service Worker
 
-Internal background queue worker for alerts and notifications.
+Searches for jobs via SerpAPI, saves new listings to MongoDB, and sends Telegram alerts with the posting link and a contact email when available. Set `REQUIRE_EMAIL=false` to include listings without an email address.

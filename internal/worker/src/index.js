@@ -1,12 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
 import cron from 'node-cron';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
-import { profile } from './profile.js';
 import { processNextJob } from './processor.js';
-import { sendApplicationPreview, telegramCall, getAllowedChats, addSubscriber } from './telegram.js';
+import { telegramCall, addSubscriber } from './telegram.js';
 
 const prisma = new PrismaClient();
 const app = express();
@@ -32,145 +29,9 @@ app.post('/jobs/search', requireAdmin, async (req, res) => {
 });
 
 app.get('/jobs', requireAdmin, async (_req, res) => {
-  const jobs = await prisma.job.findMany({ orderBy: { discoveredAt: 'desc' }, take: 100, include: { applications: true } });
+  const jobs = await prisma.job.findMany({ orderBy: { discoveredAt: 'desc' }, take: 100 });
   res.json(jobs);
 });
-app.get('/applications', requireAdmin, async (_req, res) => {
-  const rows = await prisma.application.findMany({ orderBy: { createdAt: 'desc' }, take: 100, include: { job: true } });
-  res.json(rows);
-});
-
-async function sendViaAppsScript(application, job) {
-  if (!process.env.APPS_SCRIPT_URL || !process.env.APPS_SCRIPT_SECRET) throw new Error('APPS_SCRIPT_URL / APPS_SCRIPT_SECRET is not configured');
-  if (!application.recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(application.recipientEmail)) throw new Error('No valid recipient email is stored');
-  const resumeBytes = await fs.readFile(application.resumeFile);
-  const payload = {
-    secret: process.env.APPS_SCRIPT_SECRET,
-    applicationId: application.id,
-    to: application.recipientEmail,
-    subject: application.emailSubject,
-    body: application.emailBody,
-    filename: path.basename(application.resumeFile),
-    resumeBase64: resumeBytes.toString('base64'),
-    jobTitle: job.title,
-    company: job.company
-  };
-  const response = await fetch(process.env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-  const text = await response.text();
-  let data;
-  try { data = JSON.parse(text); } catch { throw new Error(`Apps Script returned non-JSON response: ${text.slice(0, 250)}`); }
-  if (!response.ok || !data.ok) throw new Error(data.error || `Apps Script request failed (${response.status})`);
-  return data;
-}
-
-async function safeAnswerCallback(queryId, text, showAlert = false) {
-  try {
-    await telegramCall('answerCallbackQuery', {
-      callback_query_id: queryId,
-      text,
-      show_alert: showAlert
-    });
-  } catch (e) {
-    console.warn('Callback answer note:', e.message);
-  }
-}
-
-async function handleCallback(update) {
-  const query = update.callback_query;
-  if (!query) return;
-  const fromChat = String(query.message?.chat?.id ?? '');
-  if (fromChat) addSubscriber(fromChat);
-
-  const [action, id] = String(query.data || '').split(':');
-
-  if (action === 'done') {
-    await safeAnswerCallback(query.id, 'ℹ️ This application has already been processed.', true);
-    return;
-  }
-
-  const application = await prisma.application.findUnique({ where: { id }, include: { job: true } });
-  if (!application) {
-    await safeAnswerCallback(query.id, 'Application not found.', true);
-    return;
-  }
-
-  if (application.status !== 'PENDING_APPROVAL') {
-    await safeAnswerCallback(query.id, `Already processed: ${application.status}`, true);
-    return;
-  }
-
-  const jobUrl = application.job?.jobUrl;
-
-  if (action === 'reject') {
-    await prisma.application.update({ where: { id }, data: { status: 'REJECTED' } });
-    await safeAnswerCallback(query.id, '❌ Application rejected and dismissed.', true);
-
-    const buttons = [];
-    if (jobUrl) buttons.push([{ text: '🔗 View Job Posting', url: jobUrl }]);
-    buttons.push([{ text: '🗑 Rejected', callback_data: `done:${application.id}` }]);
-
-    await telegramCall('editMessageReplyMarkup', {
-      chat_id: fromChat,
-      message_id: query.message.message_id,
-      reply_markup: { inline_keyboard: buttons }
-    });
-    return;
-  }
-
-  if (action !== 'approve') return;
-
-  await safeAnswerCallback(query.id, 'Approval received. Dispatching email…');
-  const claimed = await prisma.application.updateMany({ where: { id, status: 'PENDING_APPROVAL' }, data: { status: 'SENDING', approvedAt: new Date() } });
-  if (claimed.count !== 1) return;
-
-  let notice;
-  let statusBadge;
-
-  try {
-    if (String(process.env.DRY_RUN).toLowerCase() !== 'false') {
-      await prisma.application.update({ where: { id }, data: { status: 'APPROVED_DRY_RUN' } });
-      notice = `🧪 DRY RUN: Approved “${application.job.title}”. Set DRY_RUN=false in .env to send real emails.`;
-      statusBadge = '🧪 Approved (Dry Run)';
-    } else {
-      const result = await sendViaAppsScript(application, application.job);
-      await prisma.application.update({ where: { id }, data: { status: 'SENT', sentAt: new Date(), sendError: null } });
-      notice = `✅ Email sent successfully for “${application.job.title}” at ${application.job.company}! Apps Script status: ${result.status || 'sent'}.`;
-      statusBadge = '✅ Sent via Gmail';
-    }
-  } catch (e) {
-    await prisma.application.update({ where: { id }, data: { status: 'SEND_FAILED', sendError: e.message } });
-    await telegramCall('sendMessage', { chat_id: allowedChat, text: `⚠️ Send failed for “${application.job.title}”: ${e.message}. Check your Apps Script deployment.` });
-    
-    const errButtons = [];
-    if (jobUrl) errButtons.push([{ text: '🔗 View Job Posting', url: jobUrl }]);
-    errButtons.push([{ text: '⚠️ Send Failed (Tap to Retry)', callback_data: `approve:${application.id}` }]);
-    
-    await telegramCall('editMessageReplyMarkup', {
-      chat_id: fromChat,
-      message_id: query.message.message_id,
-      reply_markup: { inline_keyboard: errButtons }
-    });
-    return;
-  }
-
-  // Show a popup alert in Telegram to confirm action
-  await safeAnswerCallback(query.id, statusBadge, true);
-
-  // Post confirmation message
-  await telegramCall('sendMessage', { chat_id: allowedChat, text: notice });
-
-  // Update the button on the original message to show the completed status
-  const finalButtons = [];
-  if (jobUrl) finalButtons.push([{ text: '🔗 View Job Posting', url: jobUrl }]);
-  finalButtons.push([{ text: statusBadge, callback_data: `done:${application.id}` }]);
-
-  await telegramCall('editMessageReplyMarkup', {
-    chat_id: fromChat,
-    message_id: query.message.message_id,
-    reply_markup: { inline_keyboard: finalButtons }
-  });
-}
-
 async function handleMessage(update) {
   const msg = update.message;
   if (!msg || !msg.text) return;
@@ -181,7 +42,7 @@ async function handleMessage(update) {
   if (text.startsWith('/get-one') || text.startsWith('/get_one') || text === '/get') {
     await telegramCall('sendMessage', {
       chat_id: fromChat,
-      text: `🔍 Searching online for a new job matching ${profile.name || 'your'} profile now...`
+      text: `🔍 Searching online for a new job now...`
     });
 
     try {
@@ -209,7 +70,7 @@ async function handleMessage(update) {
   } else if (text === '/start') {
     await telegramCall('sendMessage', {
       chat_id: fromChat,
-      text: `👋 Hello! I am your Job Assistant for ${profile.name || 'you'}.\n\n⏰ I automatically search and send 5 new jobs every day at 7:00 PM UAE time.\n\n⚡️ You can also trigger an immediate job search anytime by sending: /get-one`
+      text: `👋 Hello! I am your Job Assistant.\n\n⏰ I automatically search and send 5 new jobs every day at 7:00 PM UAE time.\n\n⚡️ You can also trigger an immediate job search anytime by sending: /get-one`
     });
   }
 }
@@ -238,14 +99,12 @@ async function telegramPoller() {
       const updates = await telegramCall('getUpdates', {
         offset,
         timeout: 25,
-        allowed_updates: ['callback_query', 'message']
+        allowed_updates: ['message']
       });
       for (const update of updates) {
         offset = update.update_id + 1;
         try {
-          if (update.callback_query) {
-            await handleCallback(update);
-          } else if (update.message) {
+          if (update.message) {
             await handleMessage(update);
           }
         } catch (e) {
