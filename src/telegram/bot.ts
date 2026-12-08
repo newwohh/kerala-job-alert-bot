@@ -102,7 +102,18 @@ export async function startBotPolling(): Promise<void> {
 }
 
 export async function post(job: Job): Promise<void> {
-  await sendJobToChat(config.channelId, job);
+  const lines = [
+    `<b>${escapeHtml(job.title)}</b>`,
+    `${escapeHtml(job.company)} · ${escapeHtml(job.source)}`,
+    `<b>Posted:</b> ${escapeHtml(job.postedAt?.trim() ?? "")}`.trimEnd()
+  ];
+
+  if (config.promoText) {
+    lines.push("", `<b>Promotion</b>\n${escapeHtml(config.promoText)}`);
+  }
+
+  lines.push("", "DM the bot: <code>/search QA</code> · <code>/subscribe QA</code> · <code>/help</code>");
+  await sendJobMessage(config.channelId, job, lines.join("\n"), "View job & apply", "Join group");
 }
 
 export async function sendJobToChat(chatId: number | string, job: Job): Promise<void> {
@@ -130,12 +141,22 @@ export async function sendJobToChat(chatId: number | string, job: Job): Promise<
     `<a href="${link}">View & Apply</a>` +
     (footerLines.length ? `\n\n────────\n${footerLines.join("\n")}` : "");
 
+  await sendJobMessage(chatId, job, message);
+}
+
+async function sendJobMessage(
+  chatId: number | string,
+  job: Job,
+  message: string,
+  applyLabel = "Apply",
+  groupLabel = config.groupTitle
+): Promise<void> {
   const inlineKeyboard: TelegramBot.InlineKeyboardButton[][] = [
-    [{ text: "Apply", url: job.link }]
+    [{ text: applyLabel, url: job.link }]
   ];
 
   if (config.groupUrl) {
-    inlineKeyboard.push([{ text: config.groupTitle, url: config.groupUrl }]);
+    inlineKeyboard.push([{ text: groupLabel, url: config.groupUrl }]);
   }
 
   if (config.promoUrl && config.promoButtonText) {

@@ -3,4 +3,5 @@ export type Job = {
   company: string;
   source: string;
   link: string;
+  postedAt?: string;
 };
